@@ -247,7 +247,15 @@ def setup_captcha_routes(app):
                 )
                 for link in prioritized_links
             )
-            if has_userscript_links:
+            # TH waits for the user's own action on the site, never a CAPTCHA
+            has_th_links = any(
+                isinstance(link, (list, tuple)) and len(link) > 1 and link[1] == "th"
+                for link in prioritized_links
+            )
+            if has_th_links:
+                debug("Redirecting to the TH manual action page")
+                redirect(f"/th/manual?package_id={quote(package_id)}")
+            elif has_userscript_links:
                 debug("Redirecting to the page for the user's own userscript")
                 redirect(f"/captcha/custom?data={quote(encoded_payload)}")
             elif has_hide_links:

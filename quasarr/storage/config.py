@@ -145,6 +145,15 @@ def decrypt_secret(token: str) -> str:
     )
 
 
+# Sites whose login is implemented before their search template exists
+_LOGIN_ONLY_HOSTNAMES = ("th",)
+
+
+# Sections whose secrets read back exactly as saved. Other sections keep the
+# historic strip and printable-ASCII filter, which existing setups rely on.
+_EXACT_SECRET_SECTIONS = ("TH",)
+
+
 class Config(object):
     _DEFAULT_CONFIG = {
         "API": [
@@ -158,7 +167,10 @@ class Config(object):
         "Settings": [
             ("hostnames_url", "secret", ""),
         ],
-        "Hostnames": [(hostname, "secret", "") for hostname in get_hostnames()],
+        "Hostnames": [
+            (hostname, "secret", "")
+            for hostname in sorted(set(get_hostnames()) | set(_LOGIN_ONLY_HOSTNAMES))
+        ],
         "FlareSolverr": [
             ("url", "str", ""),
         ],
@@ -181,6 +193,19 @@ class Config(object):
         "DD": [("user", "secret", ""), ("password", "secret", "")],
         "DL": [("user", "secret", ""), ("password", "secret", "")],
         "NX": [("user", "secret", ""), ("password", "secret", "")],
+        "TH": [
+            ("user", "secret", ""),
+            ("password", "secret", ""),
+            # metadata catalog: list path and the site's kind values, set at runtime
+            ("releases_path", "str", "/releases"),
+            ("movies_kind", "str", ""),
+            ("shows_kind", "str", ""),
+            # real TH downloads stay off until they are tested on the real site;
+            # only a deliberate edit of the ini turns them on
+            ("downloads_enabled", "bool", "False"),
+            # content pages authorized for downloads, as /catalogo/<n> paths
+            ("authorized_pages", "str", ""),
+        ],
         "JUNKIES": [("user", "secret", ""), ("password", "secret", "")],
     }
     __config__ = []
@@ -337,11 +362,12 @@ class Config(object):
                 crypt_key, crypt_iv = self._get_encryption_params()
                 cipher = AES.new(crypt_key, AES.MODE_CBC, crypt_iv)
                 try:
-                    decrypted_payload = (
-                        cipher.decrypt(base64.b64decode(value[7:]))
-                        .decode("utf-8")
-                        .strip()
-                    )
+                    raw_payload = cipher.decrypt(base64.b64decode(value[7:]))
+                    if self._section in _EXACT_SECRET_SECTIONS:
+                        # padding removed exactly: spaces at the edges and any
+                        # Unicode (no-break space, joiners) survive
+                        return unpad(raw_payload, AES.block_size).decode("utf-8")
+                    decrypted_payload = raw_payload.decode("utf-8").strip()
                 except Exception as e:
                     # The key lives in Quasarr.db, so an ini restored without its
                     # matching database decrypts to garbage. Report it as unset

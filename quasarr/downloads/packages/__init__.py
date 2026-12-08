@@ -81,7 +81,7 @@ def get_links_comment(package, package_links):
     return None
 
 
-def get_links_status(package, all_links, is_archive=False):
+def get_links_status(package, all_links, is_archive=False, skip_disabled=False):
     """
     Determine the status of links in a package.
 
@@ -92,6 +92,11 @@ def get_links_status(package, all_links, is_archive=False):
         - offline_mirror_linkids: list - offline link UUIDs to clean up (online mirror exists)
         - not_downloadable_linkids: list - "not downloadable" link UUIDs to remove by id (online mirror exists)
         - file_error_linkids: list - file-error (statusIconKey "false") link UUIDs to remove by id (online mirror exists)
+
+    ``skip_disabled`` (download list only, whose query reports ``enabled``):
+    links JDownloader disabled, such as recovery files an extraction did not
+    need, are never downloaded and so cannot hold the package open; a package
+    whose links are all disabled is still judged on all of them.
     """
     package_uuid = package.get("uuid")
     package_name = package.get("name", "unknown")
@@ -104,6 +109,12 @@ def get_links_status(package, all_links, is_archive=False):
         for link in all_links:
             if link.get("packageUUID") == package_uuid:
                 links_in_package.append(link)
+
+    if skip_disabled:
+        enabled = [link for link in links_in_package if link.get("enabled") is True]
+        if enabled and len(enabled) < len(links_in_package):
+            trace(f"Ignoring {len(links_in_package) - len(enabled)} disabled links")
+            links_in_package = enabled
 
     trace(f"Found {len(links_in_package)} links in package")
 
@@ -525,7 +536,9 @@ def get_packages(shared_state, _cache=None, auto_start=True):
             )
             debug(f"Package '{package_name}' is_archive={is_archive}")
 
-            link_details = get_links_status(package, downloader_links, is_archive)
+            link_details = get_links_status(
+                package, downloader_links, is_archive, skip_disabled=True
+            )
 
             error = link_details["error"]
             finished = link_details["all_finished"]

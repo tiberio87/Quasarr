@@ -137,3 +137,40 @@ class GetLinksStatusNotDownloadableTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GetLinksStatusDisabledLinksTests(unittest.TestCase):
+    def links(self):
+        # extracted archive parts plus a recovery file JDownloader disabled
+        done = [
+            {
+                **make_link(i, f"http://mirror-a.invalid/p{i}", finished=True),
+                "name": f"Synthetic.part{i}.rar",
+                "status": "Extraction OK",
+                "extractionStatus": "SUCCESSFUL",
+                "enabled": True,
+            }
+            for i in (1, 2)
+        ]
+        recovery = {
+            **make_link(9, "http://mirror-a.invalid/r1"),
+            "name": "Synthetic.rev",
+        }
+        return done + [recovery]
+
+    def test_disabled_recovery_file_does_not_hold_the_download_list(self):
+        result = get_links_status(PACKAGE, self.links(), True, skip_disabled=True)
+        self.assertTrue(result["all_finished"])
+        self.assertIsNone(result["error"])
+
+    def test_without_the_flag_every_link_counts(self):
+        self.assertFalse(get_links_status(PACKAGE, self.links(), True)["all_finished"])
+
+    def test_all_disabled_is_never_finished(self):
+        links = [
+            make_link(1, "http://mirror-a.invalid/a"),
+            make_link(2, "http://mirror-a.invalid/b"),
+        ]
+        self.assertFalse(
+            get_links_status(PACKAGE, links, skip_disabled=True)["all_finished"]
+        )

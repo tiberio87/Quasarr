@@ -136,6 +136,9 @@ def select_helper_package(
         raw_links = data.get("links")
         if not isinstance(raw_links, list) or not raw_links:
             continue
+        # TH packages wait for the user's own action on the site: never automated
+        if all(extract_helper_candidate_mirror(link) == "th" for link in raw_links):
+            continue
         # Order links by the category's mirror-whitelist: the whitelist order is
         # the priority ranking. Without an explicit whitelist, fall back to the
         # legacy rapidgator-first default.

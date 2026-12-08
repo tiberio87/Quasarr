@@ -50,8 +50,10 @@ def get_search_results(
         parse_episode_date,
         release_matches_search_category,
     )
+    from quasarr.search.sources import th_newznab
 
-    sources = get_sources()
+    # TH answers only for content the user authorized, while downloads are on
+    sources = {**get_sources(), **th_newznab.authorized_sources(shared_state)}
 
     if imdb_id and not imdb_id.startswith("tt"):
         imdb_id = f"tt{imdb_id}"

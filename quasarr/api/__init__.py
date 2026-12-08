@@ -14,6 +14,7 @@ from quasarr.api.jdownloader import get_jdownloader_status
 from quasarr.api.packages import setup_packages_routes
 from quasarr.api.sponsors_helper import setup_sponsors_helper_routes
 from quasarr.api.statistics import setup_statistics
+from quasarr.api.th import setup_th_routes
 from quasarr.constants import (
     LINK_PROTECTION_NAMES,
     NOTIFICATION_PROVIDERS,
@@ -66,6 +67,7 @@ def get_api(shared_state_dict, shared_state_lock):
     setup_statistics(app, shared_state)
     setup_sponsors_helper_routes(app)
     setup_packages_routes(app)
+    setup_th_routes(app, shared_state)
     audit_route_auth_modes(
         app,
         api_key_prefixes=("/api", "/download/", "/sponsors_helper/api/"),
@@ -356,6 +358,10 @@ def get_api(shared_state_dict, shared_state_lock):
             <a href="/categories" class="action-card">
                 <span class="action-icon">📁</span>
                 <span class="action-label">Categories</span>
+            </a>
+            <a href="/th" class="action-card">
+                <span class="action-icon">🔎</span>
+                <span class="action-label">TH</span>
             </a>
         </div>
 
@@ -663,9 +669,9 @@ def get_api(shared_state_dict, shared_state_lock):
 
             .quick-actions {{
                 display: grid;
-                grid-template-columns: repeat(4, 1fr);
+                grid-template-columns: repeat(5, 1fr);
                 gap: 12px;
-                max-width: 500px;
+                max-width: 625px;
                 margin: 0 auto 30px auto;
             }}
             @media (max-width: 500px) {{

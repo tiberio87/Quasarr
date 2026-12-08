@@ -124,7 +124,11 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(
                 {"mb": template, "c1": custom}, search_sources.get_sources()
             )
-            self.assertEqual({"mb": template, "c1": custom}, get_download_sources())
+            downloads = get_download_sources()
+            # TH downloads without a search template (read-only metadata search)
+            self.assertEqual("th", downloads.pop("th").initials)
+            self.assertNotIn("th", search_sources.get_sources())
+            self.assertEqual({"mb": template, "c1": custom}, downloads)
 
     def test_every_site_ships_as_a_template(self):
         from quasarr.search.sources.helpers import get_hostnames
