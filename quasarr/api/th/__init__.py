@@ -9,6 +9,7 @@ download flow (see downloads.py); the page never renders site data as HTML.
 """
 
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from bottle import request, response
@@ -95,11 +96,15 @@ def save_settings(shared_state, data):
     if "authorized_pages" in data:
         raw = data["authorized_pages"]
         entries = raw if isinstance(raw, list) else str(raw or "").split()
+        host = updates.get(("Hostnames", "th"), Config("Hostnames").get("th") or "")
         pages = []
         for entry in entries:
-            page = th_metadata.parse_media_path(str(entry).strip())
+            page = authorized_page(entry, host)
             if not page:
-                return "Authorized pages are TH content paths such as /catalogo/123."
+                return (
+                    "Authorized pages are TH content pages: a path such as "
+                    "/catalogo/123 or the page's address on the TH hostname."
+                )
             if page not in pages:
                 pages.append(page)
         updates[("TH", "authorized_pages")] = " ".join(pages)
@@ -114,6 +119,32 @@ def save_settings(shared_state, data):
     if login_changed:
         # a session of the previous host or account must not be reused
         th_session.invalidate_session(shared_state)
+    return None
+
+
+def authorized_page(entry, host):
+    """The content path of an entry: a path, or a page address on the TH host."""
+    entry = str(entry or "").strip()
+    try:
+        parts = urlsplit(entry)
+    except ValueError:
+        return None
+    if parts.netloc:
+        if not host or th_session.canonical_host(parts.netloc) != host:
+            return None
+        entry = urlunsplit(("", "", parts.path, parts.query, parts.fragment))
+    return th_metadata.parse_media_path(entry)
+
+
+def set_page_authorized(shared_state, media_path, authorized):
+    """Add or remove one content page; returns the error message or None."""
+    page = th_metadata.parse_media_path(media_path)
+    if not page or not isinstance(authorized, bool):
+        return "A TH content path and authorized true or false are required."
+    pages = sorted(th_download.authorized_pages(shared_state) - {page})
+    if authorized:
+        pages.append(page)
+    Config("TH").save("authorized_pages", " ".join(pages))
     return None
 
 
@@ -145,6 +176,17 @@ def setup_th_routes(app, shared_state):
     @require_api_key
     def put_th_settings():
         error = save_settings(shared_state, request.json)
+        if error:
+            return _json(400, success=False, error=error)
+        return _json(success=True, settings=read_settings(shared_state))
+
+    @app.post("/api/th/authorized")
+    @require_api_key
+    def th_authorize_page():
+        data = request.json or {}
+        error = set_page_authorized(
+            shared_state, data.get("media_path"), data.get("authorized")
+        )
         if error:
             return _json(400, success=False, error=error)
         return _json(success=True, settings=read_settings(shared_state))
@@ -244,7 +286,7 @@ def th_page_html(shared_state):
 
 _PAGE_HTML = """
 <div class="th" id="th">
-  <p class="th-note">TH releases reach Radarr, Sonarr and the "Send" button only for the authorized pages below, with downloads switched on. Quasarr hands over only the links TH already shows your account; otherwise the release waits in the CAPTCHA queue until you have thanked it on TH yourself.</p>
+  <p class="th-note">TH releases reach Radarr, Sonarr and the "Send" button only for the authorized pages below, with downloads switched on. Use "Authorize" on a result for content you have the right to download; it covers that content page. Quasarr hands over only the links TH already shows your account; otherwise the release waits in the CAPTCHA queue until you have thanked it on TH yourself.</p>
 
   <details class="th-box" id="th-settings-box">
     <summary>Settings</summary>
@@ -264,7 +306,7 @@ _PAGE_HTML = """
       <label for="th-downloads-enabled">Downloads</label>
       <label class="th-check"><input id="th-downloads-enabled" type="checkbox"> only for the authorized pages below</label>
       <label for="th-authorized">Authorized pages</label>
-      <textarea id="th-authorized" rows="2" placeholder="/catalogo/123, one per line: content you have the right to download"></textarea>
+      <textarea id="th-authorized" rows="2" placeholder="filled by the Authorize buttons; a TH page address or /catalogo/123 per line also works"></textarea>
     </div>
     <p class="th-actions">
       <button type="button" class="btn-primary" id="th-save">Save</button>
@@ -423,7 +465,18 @@ _PAGE_SCRIPT = r"""
     });
   });
 
+  var lastResult = null;
+  function setAuthorized(mediaPath, authorized) {
+    api('/api/th/authorized', {media_path: mediaPath, authorized: authorized}).then(function(data) {
+      if (!data.success) { say('th-status', data.error || 'error', true); return; }
+      authorizedPages = data.settings.authorized_pages || [];
+      $('th-authorized').value = authorizedPages.join('\n');
+      if (lastResult) render(lastResult);
+    });
+  }
+
   function render(result) {
+    lastResult = result;
     var table = $('th-results'), body = table.querySelector('tbody');
     var aggTable = $('th-aggregates'), aggBody = aggTable.querySelector('tbody');
     var aggregates = result.aggregates || [];
@@ -485,6 +538,16 @@ _PAGE_SCRIPT = r"""
       }
       cell(row, r.match === true ? 'accepted' : r.match === false ? 'rejected' : '');
       var jd = cell(row, '');
+      if (th.media_path) {
+        var allowed = authorizedPages.indexOf(th.media_path) >= 0;
+        var toggle = document.createElement('button');
+        toggle.type = 'button'; toggle.className = 'btn-secondary th-small';
+        toggle.textContent = allowed ? 'Revoke' : 'Authorize';
+        toggle.title = allowed ? 'Remove this content page from the authorized pages'
+          : 'I have the right to download this content: authorize its TH page';
+        toggle.addEventListener('click', function() { toggle.disabled = true; setAuthorized(th.media_path, !allowed); });
+        jd.appendChild(toggle);
+      }
       if (downloadsEnabled && th.media_path && authorizedPages.indexOf(th.media_path) >= 0 && r.category && r.relevance !== 'possible') {
         var send = document.createElement('button');
         send.type = 'button'; send.className = 'btn-secondary th-small'; send.textContent = 'Send';

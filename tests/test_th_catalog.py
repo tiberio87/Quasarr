@@ -712,6 +712,54 @@ class RouteTests(unittest.TestCase):
                 self.assertFalse(data["success"])
         self.assertEqual("", Config("TH").get("movies_kind"))
 
+    def test_pages_are_authorized_from_results_and_page_addresses(self):
+        from quasarr.storage.config import Config
+
+        Config("Hostnames").save("th", "th.invalid")
+        Config("TH").save("authorized_pages", "/catalogo/7")
+        for path, allowed, expected in (
+            ("/catalogo/9", True, ["/catalogo/7", "/catalogo/9"]),
+            ("/catalogo/9", True, ["/catalogo/7", "/catalogo/9"]),
+            ("/catalogo/7", False, ["/catalogo/9"]),
+        ):
+            code, data = self.call(
+                "POST",
+                "/api/th/authorized",
+                {"media_path": path, "authorized": allowed},
+            )
+            self.assertEqual(200, code)
+            self.assertEqual(expected, data["settings"]["authorized_pages"])
+        self.assertFalse(data["settings"]["downloads_enabled"])
+        for body in (
+            {"media_path": "/other/1", "authorized": True},
+            {"media_path": "/catalogo/1", "authorized": "yes"},
+        ):
+            with self.subTest(body):
+                self.assertEqual(400, self.call("POST", "/api/th/authorized", body)[0])
+        self.assertEqual("/catalogo/9", Config("TH").get("authorized_pages"))
+
+        code, data = self.call(
+            "PUT",
+            "/api/th/settings",
+            {"authorized_pages": ["https://TH.invalid/catalogo/3", "/catalogo/9"]},
+        )
+        self.assertEqual(
+            ["/catalogo/3", "/catalogo/9"], data["settings"]["authorized_pages"]
+        )
+        for entry in (
+            "https://other.invalid/catalogo/3",
+            "https://th.invalid/catalogo/3?x=1",
+            "https://th.invalid:8443/catalogo/3",
+        ):
+            with self.subTest(entry):
+                code, _ = self.call(
+                    "PUT", "/api/th/settings", {"authorized_pages": [entry]}
+                )
+                self.assertEqual(400, code)
+        self.assertEqual(
+            "/catalogo/3 /catalogo/9", Config("TH").get("authorized_pages")
+        )
+
     def test_api_needs_the_key(self):
         for key_value, expected in ((None, 401), ("wrong", 403)):
             with self.subTest(key_value):
