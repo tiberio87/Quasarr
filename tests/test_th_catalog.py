@@ -4,6 +4,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from io import BytesIO
 from types import SimpleNamespace
@@ -546,7 +547,7 @@ class ImdbSearchTests(CatalogCase):
     def setUp(self):
         super().setUp()
         title = patch.object(
-            th_catalog, "get_localized_title", return_value="Titolo Sintetico"
+            th_catalog, "get_search_titles", return_value=["Titolo Sintetico"]
         )
         self.title = title.start()
         self.addCleanup(title.stop)
@@ -589,10 +590,108 @@ class ImdbSearchTests(CatalogCase):
         self.assertEqual([], result["records"])
 
     def test_unknown_italian_title(self):
-        self.title.return_value = None
+        self.title.return_value = []
         result = th_catalog.search_catalog(self.state, imdb_id="tt1234567")
         self.assertEqual(th_catalog.STATUS_NO_TITLE, result["status"])
         self.assertEqual([], self.site.urls)
+
+
+class TitleCandidateTests(CatalogCase):
+    """An IMDb ID alone tries its titles in turn; only the ID confirms."""
+
+    def setUp(self):
+        super().setUp()
+        title = patch.object(
+            th_catalog,
+            "get_search_titles",
+            return_value=[
+                "Original Synthetic",
+                "Titolo Sintetico",
+                "Alternate Synthetic",
+            ],
+        )
+        self.title = title.start()
+        self.addCleanup(title.stop)
+        self.site.pages["/catalogo/1"] = content_page(
+            "https://www.imdb.com/title/tt1234567/"
+        )
+        self.site.pages["/catalogo/2"] = content_page(
+            "https://www.imdb.com/title/tt7654321/"
+        )
+
+    def searched(self):
+        return [u for u in self.site.urls if "/releases" in u]
+
+    def test_next_title_when_the_first_finds_nothing(self):
+        self.site.pages[key("/releases", q="Original Synthetic")] = page()
+        self.site.pages[key("/releases", q="Titolo Sintetico")] = page(
+            row("r1", "Titolo.Sintetico.2024.1080p", "/catalogo/1"),
+        )
+        self.site.pages[key("/releases", q="Alternate Synthetic")] = page(
+            row("r9", "Alternate.Synthetic.2024.1080p", "/catalogo/1"),
+        )
+
+        result = th_catalog.search_catalog(self.state, imdb_id="tt1234567")
+
+        self.assertEqual(["r1"], [r["th"]["release_id"] for r in result["records"]])
+        self.assertEqual("Titolo Sintetico", result["query"])
+        self.assertEqual(2, result["titles_tried"])
+        self.assertEqual(2, len(self.searched()))
+
+    def test_a_title_match_without_the_id_is_not_a_result(self):
+        # the first title lists a release of another IMDb ID: never kept,
+        # and the search goes on to the next title
+        self.site.pages[key("/releases", q="Original Synthetic")] = page(
+            row("r3", "Original.Synthetic.1999.720p", "/catalogo/2"),
+        )
+        self.site.pages[key("/releases", q="Titolo Sintetico")] = page()
+        self.site.pages[key("/releases", q="Alternate Synthetic")] = page(
+            row("r1", "Alternate.Synthetic.2024.1080p", "/catalogo/1"),
+        )
+
+        result = th_catalog.search_catalog(self.state, imdb_id="tt1234567")
+
+        self.assertEqual(["r1"], [r["th"]["release_id"] for r in result["records"]])
+        self.assertEqual({"tt1234567"}, {r["imdb_id"] for r in result["records"]})
+        self.assertEqual(3, result["titles_tried"])
+
+    def test_no_title_confirms_the_id(self):
+        for title in self.title.return_value:
+            self.site.pages[key("/releases", q=title)] = page(
+                row("r3", "Original.Synthetic.1999.720p", "/catalogo/2"),
+            )
+        result = th_catalog.search_catalog(self.state, imdb_id="tt1234567")
+        self.assertEqual([], result["records"])
+        self.assertEqual(3, result["titles_tried"])
+
+    def test_the_deadline_stops_further_titles(self):
+        self.site.pages[key("/releases", q="Original Synthetic")] = page()
+        deadline = time.monotonic() + 60
+        with patch.object(
+            th_catalog.time, "monotonic", side_effect=[deadline - 1] + [deadline] * 50
+        ):
+            result = th_catalog.search_catalog(
+                self.state, imdb_id="tt1234567", deadline=deadline
+            )
+        self.assertEqual(1, result["titles_tried"])
+        self.assertEqual(1, len(self.searched()))
+
+    def test_a_site_error_stops_further_titles(self):
+        # no page for the first title: the fake site answers with an error
+        result = th_catalog.search_catalog(self.state, imdb_id="tt1234567")
+        self.assertNotIn(
+            result["status"],
+            (th_catalog.th_listing.STATUS_OK, th_catalog.STATUS_NO_RESULTS),
+        )
+        self.assertEqual(1, result["titles_tried"])
+
+    def test_a_typed_title_is_the_only_search(self):
+        self.site.pages[key("/releases", q="Typed Title")] = page()
+        result = th_catalog.search_catalog(
+            self.state, query="Typed Title", imdb_id="tt1234567"
+        )
+        self.title.assert_not_called()
+        self.assertEqual(1, result["titles_tried"])
 
 
 class RouteTests(unittest.TestCase):

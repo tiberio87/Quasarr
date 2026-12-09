@@ -29,7 +29,7 @@ from quasarr.constants import (
     SEARCH_FANOUT_DEADLINE_SECONDS,
     SEARCH_REQUEST_TIMEOUT_SECONDS,
 )
-from quasarr.providers.imdb_metadata import get_localized_title
+from quasarr.providers.imdb_metadata import get_search_titles
 from quasarr.providers.log import debug
 from quasarr.providers.sessions import th as th_session
 from quasarr.providers.utils import is_imdb_id, is_valid_release
@@ -391,10 +391,13 @@ def search_catalog(
     """TH's own search, one page at a time.
 
     ``category`` ("movies", "shows" or None) narrows the search with TH's
-    configured kind when there is one. An IMDb ID is searched by its Italian
-    title and confirmed on the content pages, at most MAX_IMDB_LOOKUPS of
-    them. Every result is returned; ``match`` says whether Quasarr's release
-    filter would accept it for this category, query, season and episode.
+    configured kind when there is one. An IMDb ID alone is searched by its
+    candidate titles in turn (Italian, the Arr title, alternate titles, the
+    original title) until one finds releases whose content page confirms the
+    ID, within the deadline; at most MAX_IMDB_LOOKUPS content pages are read
+    per title. Titles are search terms only: every release kept is confirmed.
+    Every result is returned; ``match`` says whether Quasarr's release filter
+    would accept it for this category, query, season and episode.
     """
     if category is not None and category not in CATEGORIES:
         raise CatalogError("Unknown category")
@@ -406,18 +409,60 @@ def search_catalog(
     settings = catalog_settings(shared_state)
     base = CATEGORIES.get(category)
 
-    if imdb_id and not query:
-        query = (
-            get_localized_title(
+    if not query and not imdb_id:
+        raise CatalogError("Enter a title or an IMDb ID")
+    if query:
+        candidates = [query]
+    else:
+        candidates = [
+            " ".join(t.split())[:_MAX_QUERY]
+            for t in get_search_titles(
                 shared_state, imdb_id, "it", base, deadline=_wall_clock(deadline)
             )
-            or ""
-        )
-        if not query:
+        ]
+        if not candidates:
             return _result(None, [], status=STATUS_NO_TITLE, page=page)
-    if not query:
-        raise CatalogError("Enter a title or an IMDb ID")
 
+    result = None
+    tried = []
+    for candidate in candidates:
+        if tried and time.monotonic() >= deadline:
+            break
+        tried.append(candidate)
+        result = _search_title(
+            shared_state,
+            settings,
+            base,
+            category,
+            page,
+            candidate,
+            imdb_id,
+            season,
+            episode,
+            deadline,
+        )
+        if not imdb_id or result["records"] or result["aggregates"]:
+            break
+        # TH did not answer this title properly: the next would fare no better
+        if result["status"] not in (th_listing.STATUS_OK, STATUS_NO_RESULTS):
+            break
+    result["titles_tried"] = len(tried)
+    return result
+
+
+def _search_title(
+    shared_state,
+    settings,
+    base,
+    category,
+    page,
+    query,
+    imdb_id,
+    season,
+    episode,
+    deadline,
+):
+    """One TH search for one title, its releases confirmed against ``imdb_id``."""
     kind = settings["kinds"].get(category) if category else None
     listing = th_listing.read_listing(
         shared_state,

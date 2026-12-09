@@ -421,6 +421,11 @@ class IMDbHTML:
 # =============================================================================
 
 
+# a localized title scraped from IMDb is kept across Arr refreshes this long;
+# after that it is looked up again instead of being carried over for ever
+SCRAPED_TITLE_DAYS = 7
+
+
 def _empty_metadata():
     return {
         "title": None,
@@ -429,6 +434,17 @@ def _empty_metadata():
         "localized": {},
         "ttl": 0,
     }
+
+
+def _alternate_titles_from_arr_record(record):
+    """Every alternate title an Arr lookup lists, whatever its language."""
+    titles = []
+    for alternate in record.get("alternateTitles") or []:
+        title = alternate.get("title") if isinstance(alternate, dict) else alternate
+        title = TitleCleaner.sanitize(title) if isinstance(title, str) else None
+        if title and title not in titles:
+            titles.append(title)
+    return titles
 
 
 def _normalize_localized_title(title, language):
@@ -517,6 +533,8 @@ def _metadata_from_arr_record(record):
     metadata["year"] = record.get("year")
     metadata["poster_link"] = _poster_from_arr_record(record)
     metadata["localized"] = _localized_titles_from_arr_record(record)
+    metadata["original_title"] = TitleCleaner.sanitize(record.get("originalTitle"))
+    metadata["alternate_titles"] = _alternate_titles_from_arr_record(record)
     complete = metadata["title"] and metadata["year"] and metadata["poster_link"]
     metadata["ttl"] = (
         datetime.now().timestamp()
@@ -561,9 +579,20 @@ def _refresh_imdb_metadata(
     metadata = _metadata_from_arr_record(record)
     arr_localized = dict(metadata["localized"])
     if cached_metadata:
-        metadata["localized"] = {
-            **cached_metadata.get("localized", {}),
-            **metadata["localized"],
+        # carry over only recently scraped titles: one scraped wrongly (IMDb
+        # falls back to the original title) must not be renewed by every refresh
+        now = datetime.now().timestamp()
+        checked = cached_metadata.get("localized_checked") or {}
+        recent = {
+            language: title
+            for language, title in (cached_metadata.get("localized") or {}).items()
+            if isinstance(checked.get(language), (int, float))
+            and now - checked[language]
+            <= timedelta(days=SCRAPED_TITLE_DAYS).total_seconds()
+        }
+        metadata["localized"] = {**recent, **metadata["localized"]}
+        metadata["localized_checked"] = {
+            language: checked[language] for language in recent
         }
     _get_db("imdb_metadata").update_store(imdb_id, dumps(metadata))
     return metadata, arr_localized
@@ -584,6 +613,10 @@ def _update_cache(imdb_id, key, value, language=None):
             ):
                 metadata["localized"] = {}
             metadata["localized"][language] = value
+            checked = metadata.get("localized_checked")
+            if not isinstance(checked, dict):
+                checked = metadata["localized_checked"] = {}
+            checked[language] = datetime.now().timestamp()
         else:
             metadata[key] = value
 
@@ -649,6 +682,52 @@ def get_localized_title(
 
     warn(f"Could not get localized title for {imdb_id} in {language}")
     return None
+
+
+def _title_key(title):
+    return re.sub(r"[\W_]+", "", (title or "").casefold())
+
+
+def get_search_titles(
+    shared_state, imdb_id, language, search_category=None, deadline=None, limit=6
+):
+    """Titles a site may list a release under, best first, without duplicates.
+
+    The ``language`` title (when one is known), then the Arr lookup's main
+    title, its alternate titles and the original title. These are search
+    terms only: whatever they find must still be confirmed by IMDb ID.
+    """
+    titles = []
+
+    def add(title):
+        title = TitleCleaner.sanitize(title) if isinstance(title, str) else None
+        if title and _title_key(title) not in {_title_key(t) for t in titles}:
+            titles.append(title)
+
+    add(
+        get_localized_title(
+            shared_state, imdb_id, language, search_category, deadline=deadline
+        )
+    )
+    metadata = _get_cached_metadata(imdb_id) or {}
+    fresh = metadata.get("ttl", 0) > datetime.now().timestamp()
+    # records cached before alternate titles were kept need one Arr lookup
+    if (not fresh or "alternate_titles" not in metadata) and (
+        deadline is None or time.time() < deadline
+    ):
+        metadata, _arr_localized = _refresh_imdb_metadata(
+            shared_state, imdb_id, search_category, metadata or None
+        )
+    add(metadata.get("title"))
+    # alternate titles fill the middle; the original title keeps the last place
+    original = metadata.get("original_title")
+    for title in metadata.get("alternate_titles") or []:
+        if len(titles) >= limit - 1:
+            break
+        if _title_key(title) != _title_key(original):
+            add(title)
+    add(original)
+    return titles[:limit]
 
 
 def get_imdb_metadata(shared_state, imdb_id, search_category=None):

@@ -15,6 +15,7 @@ from quasarr.providers.imdb_metadata import (
     get_imdb_id_from_title,
     get_imdb_metadata,
     get_localized_title,
+    get_search_titles,
 )
 from quasarr.providers.radarr_api import RadarrAPIClient
 from quasarr.providers.sonarr_api import SonarrAPIClient
@@ -106,6 +107,7 @@ class IMDbMetadataTests(unittest.TestCase):
                 "year": 2029,
                 "poster_link": None,
                 "localized": {"de": "Synthetic German Title"},
+                "localized_checked": {"de": datetime.now().timestamp() - 3600},
                 "ttl": datetime.now().timestamp() - 1,
             }
         )
@@ -769,3 +771,175 @@ class ArrClientLookupTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SearchTitleTests(unittest.TestCase):
+    """Search terms for one IMDb ID: localized, Arr, alternates, original."""
+
+    def setUp(self):
+        self.db = FakeDB()
+        db = patch(
+            "quasarr.providers.imdb_metadata._get_db", side_effect=lambda table: self.db
+        )
+        db.start()
+        self.addCleanup(db.stop)
+        html = patch.object(IMDbHTML, "get_localized_title", return_value=None)
+        self.html = html.start()
+        self.addCleanup(html.stop)
+        self.radarr = MagicMock()
+        self.radarr.movie_lookup_imdb.return_value = {
+            "title": "Synthetic Arr Title",
+            "originalTitle": "Synthetic Original",
+            "year": 2030,
+            "alternateTitles": [
+                {"title": "Synthetic Alternate"},
+                {"title": "synthetic arr title"},
+                {"title": "Synthetic Original"},
+                "Synthetic Plain Alternate",
+            ],
+        }
+        self.state = FakeSharedState(radarr=self.radarr)
+
+    def store(self, **metadata):
+        self.db.values["tt0000020"] = dumps(
+            {"title": None, "year": None, "poster_link": None, **metadata}
+        )
+
+    def test_order_and_duplicates(self):
+        self.html.return_value = "Titolo Sintetico"
+        titles = get_search_titles(self.state, "tt0000020", "it", SEARCH_CAT_MOVIES)
+        self.assertEqual(
+            [
+                "Titolo Sintetico",
+                "Synthetic Arr Title",
+                "Synthetic Alternate",
+                "Synthetic Plain Alternate",
+                "Synthetic Original",
+            ],
+            titles,
+        )
+        self.radarr.movie_lookup_imdb.assert_called_once_with("tt0000020")
+
+    def test_without_a_localized_title_the_arr_titles_remain(self):
+        titles = get_search_titles(self.state, "tt0000020", "it", SEARCH_CAT_MOVIES)
+        self.assertEqual("Synthetic Arr Title", titles[0])
+        self.assertEqual("Synthetic Original", titles[-1])
+
+    def test_the_original_title_keeps_the_last_place_within_the_limit(self):
+        self.radarr.movie_lookup_imdb.return_value["alternateTitles"] = [
+            {"title": f"Synthetic Alternate {i}"} for i in range(10)
+        ]
+        titles = get_search_titles(
+            self.state, "tt0000020", "it", SEARCH_CAT_MOVIES, limit=4
+        )
+        self.assertEqual(4, len(titles))
+        self.assertEqual("Synthetic Original", titles[-1])
+
+    def test_a_series_reads_sonarr(self):
+        sonarr = MagicMock()
+        sonarr.series_lookup_imdb.return_value = {
+            "title": "Synthetic Series",
+            "alternateTitles": [{"title": "Synthetic Scene Title", "seasonNumber": -1}],
+        }
+        titles = get_search_titles(
+            FakeSharedState(sonarr=sonarr), "tt0000021", "it", SEARCH_CAT_SHOWS
+        )
+        self.assertEqual(["Synthetic Series", "Synthetic Scene Title"], titles)
+
+    def test_a_fresh_cache_needs_no_lookup(self):
+        self.store(
+            title="Cached Arr Title",
+            localized={"it": "Titolo In Cache"},
+            alternate_titles=["Cached Alternate"],
+            original_title="Cached Original",
+            ttl=datetime.now().timestamp() + 60,
+        )
+        titles = get_search_titles(self.state, "tt0000020", "it", SEARCH_CAT_MOVIES)
+        self.assertEqual(
+            [
+                "Titolo In Cache",
+                "Cached Arr Title",
+                "Cached Alternate",
+                "Cached Original",
+            ],
+            titles,
+        )
+        self.radarr.movie_lookup_imdb.assert_not_called()
+        self.html.assert_not_called()
+
+    def test_a_cache_without_alternates_is_looked_up_once(self):
+        self.store(
+            title="Cached Arr Title",
+            localized={"it": "Titolo In Cache"},
+            ttl=datetime.now().timestamp() + 60,
+        )
+        titles = get_search_titles(self.state, "tt0000020", "it", SEARCH_CAT_MOVIES)
+        self.assertIn("Synthetic Alternate", titles)
+        self.radarr.movie_lookup_imdb.assert_called_once()
+        stored = loads(self.db.values["tt0000020"])
+        self.assertIn("alternate_titles", stored)
+
+    def test_an_expired_deadline_uses_only_what_is_cached(self):
+        self.store(
+            title="Cached Arr Title",
+            localized={},
+            ttl=datetime.now().timestamp() - 1,
+        )
+        titles = get_search_titles(
+            self.state, "tt0000020", "it", SEARCH_CAT_MOVIES, deadline=0
+        )
+        self.assertEqual(["Cached Arr Title"], titles)
+        self.radarr.movie_lookup_imdb.assert_not_called()
+        self.html.assert_not_called()
+
+
+class ScrapedTitleCacheTests(unittest.TestCase):
+    """A scraped localized title is not renewed by Arr refreshes for ever."""
+
+    def setUp(self):
+        self.db = FakeDB()
+        db = patch(
+            "quasarr.providers.imdb_metadata._get_db", side_effect=lambda table: self.db
+        )
+        db.start()
+        self.addCleanup(db.stop)
+        self.radarr = MagicMock()
+        self.radarr.movie_lookup_imdb.return_value = {"title": "Synthetic Arr Title"}
+
+    def refresh(self, **cached):
+        self.db.values["tt0000030"] = dumps(
+            {"title": "Old", "ttl": datetime.now().timestamp() - 1, **cached}
+        )
+        return get_imdb_metadata(
+            FakeSharedState(radarr=self.radarr), "tt0000030", SEARCH_CAT_MOVIES
+        )
+
+    def test_an_old_scrape_is_dropped(self):
+        metadata = self.refresh(
+            localized={"it": "Wrong Scraped Title"},
+            localized_checked={"it": datetime.now().timestamp() - 8 * 86400},
+        )
+        self.assertNotIn("it", metadata["localized"])
+        self.assertNotIn("it", loads(self.db.values["tt0000030"])["localized"])
+
+    def test_a_legacy_scrape_without_a_date_is_dropped(self):
+        metadata = self.refresh(localized={"it": "Wrong Scraped Title"})
+        self.assertNotIn("it", metadata["localized"])
+
+    def test_a_recent_scrape_is_kept_with_its_date(self):
+        checked = datetime.now().timestamp() - 86400
+        metadata = self.refresh(
+            localized={"it": "Titolo Sintetico"}, localized_checked={"it": checked}
+        )
+        self.assertEqual("Titolo Sintetico", metadata["localized"]["it"])
+        self.assertEqual(checked, metadata["localized_checked"]["it"])
+
+    def test_a_new_scrape_is_dated(self):
+        with patch.object(IMDbHTML, "get_localized_title", return_value="Nuovo Titolo"):
+            title = get_localized_title(
+                FakeSharedState(radarr=self.radarr), "tt0000031", "it"
+            )
+        self.assertEqual("Nuovo Titolo", title)
+        stored = loads(self.db.values["tt0000031"])
+        self.assertEqual("Nuovo Titolo", stored["localized"]["it"])
+        self.assertIn("it", stored["localized_checked"])
