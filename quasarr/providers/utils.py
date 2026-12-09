@@ -47,7 +47,11 @@ from quasarr.search.sources.helpers import (
     get_radarr_required_hostnames,
     get_sonarr_required_hostnames,
 )
-from quasarr.storage.categories import download_category_exists, search_category_exists
+from quasarr.storage.categories import (
+    download_category_exists,
+    get_download_category_from_package_id,
+    search_category_exists,
+)
 from quasarr.storage.config import Config
 from quasarr.storage.sqlite_database import DataBase
 
@@ -1616,6 +1620,16 @@ def get_recently_searched(shared_state, context, timeout_seconds):
     return recently_searched
 
 
+# JDownloader folders (below its download directory) for the Arr categories
+DESTINATION_FOLDERS = {"movies": "radarr", "tv": "sonarr"}
+
+
+def destination_folder(package_id):
+    """JDownloader's destination for a package: its Arr's folder, else Quasarr."""
+    category = get_download_category_from_package_id(package_id)
+    return f"{DESTINATION_FOLDERS.get(category, 'Quasarr')}/<jd:packagename>"
+
+
 def download_package(links, title, password, package_id, shared_state):
     links = [sanitize_url(link) for link in links]
 
@@ -1629,7 +1643,7 @@ def download_package(links, title, password, package_id, shared_state):
                     "extractPassword": password,
                     "priority": "DEFAULT",
                     "downloadPassword": password,
-                    "destinationFolder": "Quasarr/<jd:packagename>",
+                    "destinationFolder": destination_folder(package_id),
                     "comment": package_id,
                     "overwritePackagizerRules": True,
                 }

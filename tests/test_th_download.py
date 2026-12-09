@@ -626,7 +626,7 @@ class EndToEndTests(unittest.TestCase):
                 False,
                 "Synthetic.Movie.2024.1080p.WEB",
                 package_id,
-                "Quasarr/<jd:packagename>",
+                "radarr/<jd:packagename>",
             ),
             (
                 params["autostart"],
