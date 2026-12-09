@@ -15,7 +15,10 @@ Only associations the page markup itself makes (captured live, sanitized):
 The page has no release IDs, so nothing here is tied to a list row. Progress
 blocks ("in corso", "8 di 10 episodi") are not inside anything that names a
 season and are reported without one. Counts never say which episodes exist:
-8 of 10 published does not mean episodes 1 to 8. Hoster links are never read.
+8 of 10 published does not mean episodes 1 to 8. The watch tracker lists
+every planned episode and confirms none either. Only the file names a thanked
+version shows (``S04E02``, several archive parts, repeated per mirror) confirm
+an episode, for that version alone; a locked version confirms nothing.
 """
 
 import json
@@ -184,6 +187,8 @@ def parse_season_details(html):
         if item["episode_size"] is None:
             notes.append(f"{item['title']}: no size stated per episode")
 
+    version_panels = _version_panels(soup)
+
     series_in_progress = any(
         _IN_PROGRESS.search(_text(node)) for node in soup.select(SERIES_META)
     )
@@ -191,9 +196,41 @@ def parse_season_details(html):
         "seasons": [seasons[n] for n in sorted(seasons)],
         "versions": versions,
         "progress": progress,
+        "version_panels": version_panels,
         "series_in_progress": series_in_progress,
         "notes": notes,
     }
+
+
+def _version_panels(soup):
+    """Per series version: its own statement and the episodes its files confirm."""
+    from quasarr.search.sources import th_download
+
+    panels = []
+    for panel in soup.select(th_download.SEASON_PANEL):
+        text = th_download._season_panel_text(soup, panel)
+        locked = panel.select_one(th_download.THANKS_GATE) is not None
+        confirmed = set()
+        if not locked:
+            for anchor in panel.select(
+                f"{th_download.SERIES_LINK_BOX} {th_download.HOSTER_CARD} "
+                f"{th_download.FILE_LINK}"
+            ):
+                if any(c in th_download.PROMOTION for c in anchor.get("class", [])):
+                    continue
+                confirmed |= th_download.file_episodes(anchor.get("href") or "")
+        panels.append(
+            {
+                "title": text[:200],
+                "resolution": th_metadata.parse_resolution(text),
+                "locked": locked,
+                # only file names confirm episodes, and only for this version
+                "confirmed_episodes": [
+                    f"S{s:02d}E{e:02d}" for s, e in sorted(confirmed)
+                ],
+            }
+        )
+    return panels
 
 
 def _same_progress(a, b):

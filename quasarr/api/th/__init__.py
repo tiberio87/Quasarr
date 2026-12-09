@@ -529,8 +529,12 @@ _PAGE_SCRIPT = r"""
         line(box, 'Progress shown without a season: ' + (p.in_progress_label ? 'in progress' : '') +
           (p.total ? ' ' + p.published + ' of ' + p.total + ' episodes' : ''), 'th-sub');
       });
+      (d.version_panels || []).forEach(function(v) {
+        line(box, 'Version ' + v.title + ': ' + (v.locked ? 'not thanked yet, no episode confirmed'
+          : (v.confirmed_episodes.length ? 'files confirm ' + v.confirmed_episodes.join(', ') : 'no episode named in its files')), 'th-sub');
+      });
       (d.notes || []).forEach(function(n) { line(box, n, 'th-sub th-bad'); });
-      line(box, 'Counts say how many episodes are published, not which ones. Sizes are per episode as TH states them.', 'th-note');
+      line(box, 'Counts say how many episodes are published, not which ones; only a thanked version\'s file names confirm episodes. Sizes are per episode as TH states them.', 'th-note');
     });
   }
 

@@ -10,8 +10,8 @@ and hands over the links already visible for the requested release. When none
 are, the package waits in Quasarr's protected queue until the user has thanked
 the release on TH in the browser and asks for a retry.
 
-Downloads are off unless switched on, and then only for the content pages the
-user listed as authorized; every other page is refused before any request.
+Downloads are off unless switched on (one switch, for content the user has
+the right to download).
 
 Markup, from sanitized live captures of a thanked and an unthanked release:
 
@@ -26,11 +26,22 @@ Markup, from sanitized live captures of a thanked and an unthanked release:
   ``ol.hl-list``, with the archive password on ``div.hl``;
 - ``a.ph-host`` and ``a.hl-premium`` advertise hoster accounts: never files.
 
+Series pages differ: one ``article.rel-panel`` holds a ``div.rel-season`` per
+version (``data-season-panel``, with a version tab ``button[data-season-tab]``
+of the same index), each with its own thanks gate or link block; the version
+key is empty and no release name or ID appears on the page. A release then
+belongs to the one version whose own heading and tab state the release's
+resolution, and its codec when several state that resolution; anything less
+than exactly one such version is no association. A thanked version's files
+name their episodes (``S04E02``), several archive parts each, repeated per
+mirror: only those names confirm an episode, never a published count.
+
 A panel whose version or file names contradict the grabbed release's quality
 is refused rather than sent.
 """
 
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -44,6 +55,7 @@ from quasarr.downloads.sources.helpers.abstract_source import AbstractDownloadSo
 from quasarr.providers.log import debug, info
 from quasarr.providers.sessions import th as th_session
 from quasarr.search.sources import th_metadata
+from quasarr.search.sources.th_seasons import _episode_size
 
 hostname = "th"
 # label of the waiting link in the protected queue; never a hoster name
@@ -51,7 +63,11 @@ MANUAL_MIRROR = "th"
 PANEL = "article.rel-panel"
 VERSION_HEADING = "section.vm header.vm-head h3"
 THANKS_GATE = "button[data-thanks], div.ll"
-LINK_BOX = "div.rel-links div.hl"
+LINK_BOX = "div.rel-links div.hl, div.hl[data-hl]"
+SERIES_LINK_BOX = "div.hl[data-hl]"
+SEASON_PANEL = "div.rel-season[data-season-panel]"
+SEASON_TAB = "button[data-season-tab]"
+VERSION_SIZE = "section.vm header.vm-head span.vm-size"
 HOSTER_CARD = "section.hl-card"
 HOSTER_NAME = ".hl-card__name"
 FILE_LINK = "ol.hl-list li a[href]"
@@ -99,17 +115,63 @@ class ThLinks:
     version: str | None = None
     # the page contradicts the grabbed release: a retry cannot fix it
     mismatch: bool = False
+    # bytes per episode, as the version's own header states it
+    episode_size: int | None = None
+
+    @property
+    def episodes(self):
+        """(season, episode) pairs the visible file names confirm."""
+        return sorted({e for link in self.links for e in file_episodes(link[0])})
 
 
-def release_url(host, media_path, release_id):
+def release_url(host, media_path, release_id, episode=None):
     """The address a TH release is grabbed with: its content page, release in the fragment.
 
-    The fragment is never sent to TH; it only tells Quasarr which release to read.
+    The fragment is never sent to TH; it only tells Quasarr which release to
+    read and, for one confirmed episode of a season release, which episode
+    (``(season, episode)``) to take from it.
     """
     media_path = th_metadata.parse_media_path(media_path)
-    if not media_path or not _RELEASE_ID.match(str(release_id or "")):
+    release_id = str(release_id or "")
+    if not media_path or not _RELEASE_ID.match(release_id) or ":" in release_id:
         raise ValueError("Not a TH release")
+    if episode is not None:
+        release_id += ":S{:02d}E{:02d}".format(*episode)
     return f"https://{host}{media_path}#{_FRAGMENT}{release_id}"
+
+
+_EPISODE_SUFFIX = re.compile(r"^(.+):S(\d{2,3})E(\d{2,4})$")
+
+
+def split_release_id(release_id):
+    """(list release ID, (season, episode) or None) of a grab's release ID."""
+    match = _EPISODE_SUFFIX.match(release_id or "")
+    if match:
+        return match.group(1), (int(match.group(2)), int(match.group(3)))
+    return release_id, None
+
+
+# S04E02, S04E01E02, S04E01-E03, S04E01-03 as whole tokens of a file name
+_FILE_EPISODES = re.compile(
+    r"(?<![A-Za-z0-9])S(\d{1,2})[ ._-]?((?:E\d{1,3})(?:(?:[ ._-]?E|-E?)\d{1,3})*)(?![A-Za-z0-9])",
+    re.I,
+)
+
+
+def file_episodes(url):
+    """(season, episode) pairs a file link's name states; archive parts add none."""
+    try:
+        name = urlsplit(url).path.rsplit("/", 1)[-1]
+    except ValueError:
+        return set()
+    found = set()
+    for match in _FILE_EPISODES.finditer(name):
+        season, tail = int(match.group(1)), match.group(2)
+        numbers = [int(n) for n in re.findall(r"\d{1,3}", tail)]
+        if re.search(r"-E?\d", tail) and len(numbers) == 2 and numbers[0] < numbers[1]:
+            numbers = list(range(numbers[0], numbers[1] + 1))
+        found.update((season, n) for n in numbers)
+    return found
 
 
 def parse_release_url(url, host):
@@ -135,8 +197,69 @@ def _normalized(text):
     return re.sub(r"[^a-z0-9]", "", (text or "").lower())
 
 
+_CODEC_FAMILIES = {"x264": "h264", "h264": "h264", "avc": "h264"}
+_CODEC_FAMILIES.update({"x265": "h265", "h265": "h265", "hevc": "h265"})
+
+
+def _codecs(text):
+    """Codec families a text states: H.264/x264/AVC as h264, H.265/x265/HEVC as h265."""
+    return {
+        _CODEC_FAMILIES.get(re.sub(r"[.\s]", "", m.lower()), m.lower())
+        for m in th_metadata._CODEC.findall(text or "")
+    }
+
+
+def _stated_resolutions(text):
+    """Every resolution a text states; 4K and UHD count as 2160p."""
+    found = _qualities(text)
+    if th_metadata._RESOLUTION_2160.search(text or ""):
+        found.add("2160p")
+    return found
+
+
+def _season_panel_text(soup, panel):
+    """What a series version states about itself: its heading and its tab."""
+    heading = panel.select_one(VERSION_HEADING)
+    tab = soup.select_one(
+        f'{SEASON_TAB}[data-season-tab="{panel.get("data-season-panel")}"]'
+    )
+    return " ".join(
+        node.get_text(" ", strip=True) for node in (heading, tab) if node is not None
+    )
+
+
+def _season_panel_of(soup, release_name):
+    """The one series version that states the release's resolution (and codec)."""
+    panels = soup.select(SEASON_PANEL)
+    resolution = th_metadata.parse_resolution(release_name)
+    if not panels or not resolution:
+        return None
+    stated = [(p, _season_panel_text(soup, p)) for p in panels]
+    resolutions = [_stated_resolutions(text) for _p, text in stated]
+    # a version stating no resolution, or several, could be any release's
+    if any(len(r) != 1 for r in resolutions):
+        return None
+    found = [
+        (p, text)
+        for (p, text), r in zip(stated, resolutions, strict=True)
+        if r == {resolution}
+    ]
+    if len(found) > 1:
+        codecs = _codecs(release_name)
+        if len(codecs) != 1:
+            return None
+        if any(len(_codecs(text)) != 1 for _p, text in found):
+            return None
+        found = [(p, text) for p, text in found if _codecs(text) == codecs]
+    return found[0][0] if len(found) == 1 else None
+
+
 def _panel_of(soup, release_name):
-    """The one version panel whose version key contains the release name, else None."""
+    """The one version panel of a release, else None.
+
+    Movies: the panel whose version key contains the release name. Series
+    (empty keys): see _season_panel_of.
+    """
     name = _normalized(re.sub(r"\.(mkv|mp4|avi)$", "", release_name or "", flags=re.I))
     if len(name) < 8:
         return None
@@ -145,18 +268,21 @@ def _panel_of(soup, release_name):
         for panel in soup.select(PANEL)
         if name in _normalized(panel.get("data-version-key"))
     ]
-    return found[0] if len(found) == 1 else None
+    if found:
+        return found[0] if len(found) == 1 else None
+    return _season_panel_of(soup, release_name)
 
 
 def _qualities(text):
     return {f"{int(q)}p" for q in _QUALITY.findall(text or "")}
 
 
-def extract_links(html, release_name, host, quality=None):
+def extract_links(html, release_name, host, quality=None, episode=None):
     """The visible file links of one release, named as TH's list names it.
 
     ``quality`` ("1080p") is the grabbed release's; a panel of another quality,
-    or file names of another quality, are refused.
+    or file names of another quality, are refused. ``episode`` ((season,
+    episode)) keeps only the files naming that episode, every part and mirror.
     """
     soup = BeautifulSoup(html or "", "html.parser")
     panel = _panel_of(soup, release_name)
@@ -185,8 +311,15 @@ def extract_links(html, release_name, host, quality=None):
     box = panel.select_one(LINK_BOX)
     password = ((box.get("data-hl-password") or "").strip() or None) if box else None
     expected = quality or version
+    size = panel.select_one(VERSION_SIZE)
+    episode_size = _episode_size(size.get_text(" ", strip=True)) if size else None
     links, internal = [], 0
-    for card in panel.select(f"div.rel-links {HOSTER_CARD}"):
+    # movies keep their cards in div.rel-links; a series version's link block
+    # sits in its episode list instead
+    cards = panel.select(f"div.rel-links {HOSTER_CARD}") or panel.select(
+        f"{SERIES_LINK_BOX} {HOSTER_CARD}"
+    )
+    for card in cards:
         name = card.select_one(HOSTER_NAME)
         mirror = name.get_text(" ", strip=True) if name else ""
         for anchor in card.select(FILE_LINK):
@@ -214,6 +347,8 @@ def extract_links(html, release_name, host, quality=None):
                 )
             if any(link[0] == href for link in links):
                 continue
+            if episode is not None and episode not in file_episodes(href):
+                continue
             links.append(
                 [href, mirror.lower() or normalize_mirror_token(href) or "direct"]
             )
@@ -225,6 +360,17 @@ def extract_links(html, release_name, host, quality=None):
             internal_links=internal,
             password=password,
             version=version,
+            episode_size=episode_size,
+        )
+    if episode is not None and cards:
+        # the version is unlocked but no file names this episode
+        return ThLinks(
+            STATE_UNRECOGNIZED,
+            reason="TH lists no files of S{:02d}E{:02d} for this release".format(
+                *episode
+            ),
+            version=version,
+            mismatch=True,
         )
     if internal:
         return ThLinks(
@@ -250,7 +396,8 @@ def read_release_links(shared_state, url, title, deadline=None, quality=None):
     target = parse_release_url(url, host) if host else None
     if not target:
         raise ValueError("Not a TH release address")
-    page_url, _release_id = target
+    page_url, release_id = target
+    _list_id, episode = split_release_id(release_id)
     if deadline is None:
         deadline = time.monotonic() + DEADLINE_SECONDS
     try:
@@ -270,9 +417,62 @@ def read_release_links(shared_state, url, title, deadline=None, quality=None):
     if response.status_code in (404, 410):
         return ThLinks(STATE_GONE, reason=f"TH answered {response.status_code}")
     response.raise_for_status()
-    result = extract_links(th_metadata.response_html(response), title, host, quality)
+    result = extract_links(
+        th_metadata.response_html(response), title, host, quality, episode
+    )
     debug(f"TH release links: {result.state}, {len(result.links)} visible")
     return result
+
+
+# a content page read for confirmed episodes is kept this long (seconds), so
+# one search reads it once and a thanks shows up within minutes
+PAGE_CACHE_SECONDS = 300
+_page_cache = {}
+_page_cache_lock = threading.Lock()
+
+
+def _content_page(shared_state, host, media_path, deadline):
+    key = (host, media_path)
+    now = time.monotonic()
+    with _page_cache_lock:
+        cached = _page_cache.get(key)
+        if cached and now - cached[0] <= PAGE_CACHE_SECONDS:
+            return cached[1]
+    response = th_session.fetch_via_requests_session(
+        shared_state,
+        "GET",
+        f"https://{host}{media_path}",
+        timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS,
+        deadline=deadline,
+    )
+    html = th_metadata.response_html(response)
+    with _page_cache_lock:
+        for stale in [
+            k for k, v in _page_cache.items() if now - v[0] > PAGE_CACHE_SECONDS
+        ]:
+            del _page_cache[stale]
+        _page_cache[key] = (now, html)
+    return html
+
+
+def confirmed_episodes(shared_state, host, media_path, release_name, deadline=None):
+    """The release's visible files, or None when its version is not readable.
+
+    ``.episodes`` are the episodes those file names confirm; a version still
+    locked, ambiguous or of another quality confirms none (None).
+    """
+    if not downloads_enabled(shared_state):
+        return None
+    media_path = th_metadata.parse_media_path(media_path)
+    if not media_path:
+        return None
+    if deadline is None:
+        deadline = time.monotonic() + DEADLINE_SECONDS
+    html = _content_page(shared_state, host, media_path, deadline)
+    result = extract_links(
+        html, release_name, host, th_metadata.parse_resolution(release_name)
+    )
+    return result if result.state == STATE_READY else None
 
 
 class Source(AbstractDownloadSource):

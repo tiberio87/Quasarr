@@ -246,6 +246,11 @@ def _matches(record, base, query, season, episode):
     return False
 
 
+def accepts(record, base, query, season=None, episode=None):
+    """Whether Quasarr's release filter accepts a record for this search."""
+    return _matches(record, base, query, season, episode)
+
+
 # --- IMDb -------------------------------------------------------------------
 
 

@@ -181,6 +181,7 @@ class ParseTests(unittest.TestCase):
                 "seasons": [],
                 "versions": [],
                 "progress": [],
+                "version_panels": [],
                 "series_in_progress": False,
                 "notes": [],
             },
