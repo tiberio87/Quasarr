@@ -204,7 +204,6 @@ class Config(object):
             # only a deliberate edit of the ini turns them on
             ("downloads_enabled", "bool", "False"),
             # content pages authorized for downloads, as /catalogo/<n> paths
-            ("authorized_pages", "str", ""),
         ],
         "JUNKIES": [("user", "secret", ""), ("password", "secret", "")],
     }

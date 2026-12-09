@@ -462,6 +462,7 @@ def process_links(
             title=title,
             case=NotificationType.CAPTCHA,
             imdb_id=imdb_id,
+            details=source_result.get("notification_details"),
             source=source_url,
         )
         store_protected_links(

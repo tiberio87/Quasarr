@@ -520,7 +520,6 @@ class ThConfigTests(unittest.TestCase):
                 ("movies_kind", "str", ""),
                 ("shows_kind", "str", ""),
                 ("downloads_enabled", "bool", "False"),
-                ("authorized_pages", "str", ""),
             ],
             Config._DEFAULT_CONFIG["TH"],
         )

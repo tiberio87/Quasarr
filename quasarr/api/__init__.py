@@ -15,6 +15,7 @@ from quasarr.api.packages import setup_packages_routes
 from quasarr.api.sponsors_helper import setup_sponsors_helper_routes
 from quasarr.api.statistics import setup_statistics
 from quasarr.api.th import setup_th_routes
+from quasarr.api.th.downloads import start_watcher as start_th_watcher
 from quasarr.constants import (
     LINK_PROTECTION_NAMES,
     NOTIFICATION_PROVIDERS,
@@ -68,6 +69,7 @@ def get_api(shared_state_dict, shared_state_lock):
     setup_sponsors_helper_routes(app)
     setup_packages_routes(app)
     setup_th_routes(app, shared_state)
+    start_th_watcher(shared_state)
     audit_route_auth_modes(
         app,
         api_key_prefixes=("/api", "/download/", "/sponsors_helper/api/"),

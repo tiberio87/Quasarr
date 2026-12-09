@@ -2,14 +2,13 @@
 # Quasarr
 # Project by https://github.com/rix1337
 
-"""TH releases for Radarr and Sonarr, limited to authorized content.
+"""TH releases for Radarr and Sonarr, while TH downloads are switched on.
 
-Only IMDb searches are answered, and only while TH downloads are on: TH's own
-search finds the releases (by the Italian title, each content page's IMDb ID
-confirmed), and only releases of content pages the user authorized are
-returned, with a link Quasarr's native download flow grabs through
-``th_download``. Everything else answers nothing, so TH never offers a release
-the user could not download. There is no feed.
+Only IMDb searches are answered: TH's own search finds the releases (by the
+Italian title, each content page's IMDb ID confirmed), and only releases
+Quasarr's release filter accepts are returned, with a link the native download
+flow grabs through ``th_download``. TH itself shows a release's files only
+after the user thanked it on the site, by hand. There is no feed.
 """
 
 import time
@@ -56,8 +55,7 @@ class Source(AbstractSearchSource):
         **kwargs,
     ):
         imdb_id = is_imdb_id(search_string)
-        authorized = th_download.authorized_pages(shared_state)
-        if not imdb_id or not authorized:
+        if not imdb_id:
             return []
         if not th_download.downloads_enabled(shared_state):
             return []
@@ -87,9 +85,9 @@ class Source(AbstractSearchSource):
         for record in result.get("records") or []:
             th = record["th"]
             media_path = th.get("media_path")
-            # authorized content only, confirmed as this IMDb ID, accepted by
-            # Quasarr's release filter for this category and numbering
-            if media_path not in authorized or record.get("imdb_id") != imdb_id:
+            # confirmed as this IMDb ID, accepted by Quasarr's release filter
+            # for this category and numbering
+            if not media_path or record.get("imdb_id") != imdb_id:
                 continue
             if record.get("match") is not True:
                 continue
@@ -121,20 +119,18 @@ class Source(AbstractSearchSource):
                     "type": "protected",
                 }
             )
-        debug(f"TH offers {len(releases)} authorized releases for {imdb_id}")
+        debug(f"TH offers {len(releases)} releases for {imdb_id}")
         return releases
 
 
 def authorized_sources(shared_state):
-    """{"th": Source} while TH downloads are on for at least one page, else {}.
+    """{"th": Source} while TH downloads are on, else {}.
 
     Kept out of the general source registry on purpose: the sites, login and
     category pages never list TH; only searches reach it.
     """
     try:
-        if th_download.downloads_enabled(shared_state) and th_download.authorized_pages(
-            shared_state
-        ):
+        if th_download.downloads_enabled(shared_state):
             return {hostname: Source()}
     except Exception as e:
         debug(f"TH search unavailable: {type(e).__name__}")

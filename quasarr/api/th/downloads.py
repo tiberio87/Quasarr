@@ -2,17 +2,21 @@
 # Quasarr
 # Project by https://github.com/rix1337
 
-"""TH grabs, the waiting state and the user's retry, on Quasarr's own queue.
+"""TH grabs, the waiting state and its checks, on Quasarr's own queue.
 
 A grab goes through Quasarr's native download flow. When TH already shows the
 release's links to the user's account, they go to JDownloader like any other
-source's links. Otherwise the package waits in the protected queue (with the
-usual notification) until the user has thanked the release on TH in the
-browser and presses Retry. Quasarr never thanks and never sends anything to TH
-besides reading the content page.
+source's links. Otherwise the package waits in the protected queue; its usual
+notification links the release's TH page. Once the user has thanked it there
+by hand, the watcher finds the links on its own: it reads one waiting page at
+a time with growing pauses, so it needs no visit to Quasarr's UI (Retry on the
+TH action page does the same read at once). Quasarr never thanks and never
+sends anything to TH besides reading the content page.
 """
 
 import json
+import threading
+import time
 from html import escape
 from urllib.parse import quote
 
@@ -28,7 +32,9 @@ from quasarr.downloads import (
 )
 from quasarr.providers.auth import require_api_key
 from quasarr.providers.html_templates import render_centered_html
-from quasarr.providers.log import info
+from quasarr.providers.log import debug, info
+from quasarr.providers.notifications import update_release_notification
+from quasarr.providers.notifications.helpers.notification_types import NotificationType
 from quasarr.providers.sessions import th as th_session
 from quasarr.providers.statistics import StatsHelper
 from quasarr.search.sources import th_download, th_metadata
@@ -82,10 +88,6 @@ def grab(shared_state, data):
     url = th_download.release_url(
         host, data.get("media_path"), str(data.get("release_id") or "")
     )
-    if not th_download.download_allowed(shared_state, data.get("media_path")):
-        raise th_download.DownloadsDisabledError(
-            "This TH content page is not authorized for downloads"
-        )
     size = data.get("size")
     size_mb = size // (1024 * 1024) if type(size) is int and size > 0 else None  # noqa: E721
     imdb_id = data.get("imdb_id")
@@ -114,8 +116,17 @@ def grab(shared_state, data):
     return {"state": "sent", "package_id": package_id}
 
 
+# the user's Retry and the watcher never read or send one package twice at once
+_RETRY_LOCK = threading.Lock()
+
+
 def retry(shared_state, package_id):
     """Read the waiting release once more; returns (state, detail)."""
+    with _RETRY_LOCK:
+        return _retry(shared_state, package_id)
+
+
+def _retry(shared_state, package_id):
     data = _protected(shared_state, package_id)
     url = _th_link(data)
     if not url:
@@ -135,6 +146,12 @@ def retry(shared_state, package_id):
     if result.state == th_download.STATE_GONE or result.mismatch:
         fail(title, package_id, shared_state, reason=result.reason)
         shared_state.get_db("protected").delete(package_id)
+        update_release_notification(
+            shared_state,
+            data,
+            NotificationType.FAILED,
+            details={"reason": result.reason},
+        )
         return "gone", result.reason
     if result.state != th_download.STATE_READY:
         return "waiting", result.reason
@@ -169,6 +186,81 @@ def retry(shared_state, package_id):
         notifications=data.get("notifications"),
     )
     return "crypter", len(classified["auto"]) + len(classified["protected"])
+
+
+# pauses between reads of one waiting page: a thank is noticed within minutes
+# at first, then at most hourly while the package keeps waiting
+WATCH_DELAYS = (120, 300, 600, 900, 1800, 3600)
+# how often the watcher looks for a due page; it reads at most one per tick
+WATCH_TICK_SECONDS = 30
+# after a failed read (network, login, TH errors) TH is left alone this long
+WATCH_ERROR_PAUSE_SECONDS = 600
+
+
+class Watcher:
+    """Reads waiting TH packages again until TH shows their links."""
+
+    def __init__(self, shared_state):
+        self.shared_state = shared_state
+        self.due = {}  # package ID -> (monotonic time of the next read, step)
+        self.paused_until = 0.0
+
+    def waiting_packages(self):
+        rows = self.shared_state.get_db("protected").retrieve_all_titles() or []
+        waiting = []
+        for package_id, raw in rows:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            if _th_link(data):
+                waiting.append(package_id)
+        return waiting
+
+    def tick(self, now=None):
+        """Read at most one due page; returns (package ID, state) or None."""
+        now = time.monotonic() if now is None else now
+        if not th_download.downloads_enabled(self.shared_state):
+            return None
+        waiting = self.waiting_packages()
+        for package_id in list(self.due):
+            if package_id not in waiting:
+                del self.due[package_id]
+        for package_id in waiting:
+            self.due.setdefault(package_id, (now + WATCH_DELAYS[0], 0))
+        if now < self.paused_until or not self.due:
+            return None
+        package_id, (when, step) = min(self.due.items(), key=lambda item: item[1][0])
+        if when > now:
+            return None
+        state, detail = retry(self.shared_state, package_id)
+        if state in ("waiting", "error"):
+            step = min(step + 1, len(WATCH_DELAYS) - 1)
+            self.due[package_id] = (now + WATCH_DELAYS[step], step)
+            if state == "error":
+                self.paused_until = now + WATCH_ERROR_PAUSE_SECONDS
+        else:
+            self.due.pop(package_id, None)
+        debug(f"TH watcher read {package_id}: {state}")
+        if state == "sent":
+            info(f"TH links of {package_id} appeared and went to JDownloader")
+        return package_id, state
+
+    def run(self):
+        while True:
+            time.sleep(WATCH_TICK_SECONDS)
+            try:
+                self.tick()
+            except Exception as e:
+                info(f"TH watcher check failed: {type(e).__name__}")
+
+
+def start_watcher(shared_state):
+    thread = threading.Thread(
+        target=Watcher(shared_state).run, name="th-watcher", daemon=True
+    )
+    thread.start()
+    return thread
 
 
 def _button(label, onclick, kind="secondary"):
@@ -215,8 +307,8 @@ def manual_page(shared_state, package_id, message=None, bad=False):
     <p><b>{title}</b></p>
     <p>TH shows this release's download links only to accounts that thanked it.
     Quasarr does not thank for you. Open the release on TH, thank it yourself
-    with your account, then press Retry: Quasarr reads the page once more and
-    sends the links TH shows to JDownloader.</p>
+    with your account. Quasarr checks the page again on its own and sends the
+    links TH shows to JDownloader; Retry checks it right now.</p>
     {note}
     {open_button}
     <form method="post" action="/th/manual/retry">

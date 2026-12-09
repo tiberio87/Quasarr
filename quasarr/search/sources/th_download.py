@@ -35,6 +35,7 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+import requests
 from bs4 import BeautifulSoup
 
 from quasarr.constants import DOWNLOAD_REQUEST_TIMEOUT_SECONDS
@@ -71,25 +72,13 @@ def downloads_enabled(shared_state):
     )
 
 
-def authorized_pages(shared_state):
-    """Content pages the user authorized for downloads, as /catalogo/<n> paths."""
-    raw = shared_state.values["config"](hostname.upper()).get("authorized_pages")
-    pages = (th_metadata.parse_media_path(p) for p in re.split(r"[\s,]+", raw or ""))
-    return {p for p in pages if p}
-
-
-def download_allowed(shared_state, media_path):
-    """Downloads are on and this content page is one the user authorized."""
-    media_path = th_metadata.parse_media_path(media_path)
-    return bool(
-        media_path
-        and downloads_enabled(shared_state)
-        and media_path in authorized_pages(shared_state)
-    )
-
-
 # one content page read: login, renewal and redirects included
 DEADLINE_SECONDS = 3 * DOWNLOAD_REQUEST_TIMEOUT_SECONDS
+
+THANKS_NOTICE = (
+    "Thank this release on TH yourself (Source link). Quasarr then finds the "
+    "links by itself and sends them to JDownloader."
+)
 
 STATE_READY = "ready"
 # the release is on the page without visible links: thank it on TH, then retry
@@ -262,17 +251,22 @@ def read_release_links(shared_state, url, title, deadline=None, quality=None):
     if not target:
         raise ValueError("Not a TH release address")
     page_url, _release_id = target
-    if not download_allowed(shared_state, urlsplit(page_url).path):
-        raise DownloadsDisabledError("This TH content page is not authorized")
     if deadline is None:
         deadline = time.monotonic() + DEADLINE_SECONDS
-    response = th_session.fetch_via_requests_session(
-        shared_state,
-        "GET",
-        page_url,
-        timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS,
-        deadline=deadline,
-    )
+    try:
+        response = th_session.fetch_via_requests_session(
+            shared_state,
+            "GET",
+            page_url,
+            timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS,
+            deadline=deadline,
+        )
+    except requests.HTTPError as e:
+        # the session raises on HTTP errors; only a missing page is final
+        status = getattr(e.response, "status_code", None)
+        if status in (404, 410):
+            return ThLinks(STATE_GONE, reason=f"TH answered {status}")
+        raise
     if response.status_code in (404, 410):
         return ThLinks(STATE_GONE, reason=f"TH answered {response.status_code}")
     response.raise_for_status()
@@ -308,6 +302,11 @@ class Source(AbstractDownloadSource):
             return {"links": result.links, "password": result.password}
         if result.state == STATE_GONE or result.mismatch:
             return {"links": [], "error": result.reason, "terminal": True}
-        # waiting for the user's own action on TH: Quasarr's protected queue
+        # waiting for the user's own action on TH: Quasarr's protected queue,
+        # whose notification links the TH page; the watcher reads it again
         info(f"TH links of {title} need the user's action on TH: {result.reason}")
-        return {"links": [[url, MANUAL_MIRROR]], "protected": True}
+        return {
+            "links": [[url, MANUAL_MIRROR]],
+            "protected": True,
+            "notification_details": {"reason": THANKS_NOTICE},
+        }

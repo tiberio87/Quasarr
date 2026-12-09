@@ -9,7 +9,6 @@ download flow (see downloads.py); the page never renders site data as HTML.
 """
 
 import time
-from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from bottle import request, response
@@ -19,7 +18,7 @@ from quasarr.constants import SEARCH_FANOUT_DEADLINE_SECONDS
 from quasarr.providers.auth import require_api_key
 from quasarr.providers.html_templates import json_for_script, render_form
 from quasarr.providers.sessions import th as th_session
-from quasarr.search.sources import th_catalog, th_download, th_metadata, th_seasons
+from quasarr.search.sources import th_catalog, th_seasons
 from quasarr.storage.config import Config
 
 _SETTING_KEYS = ("releases_path", "movies_kind", "shows_kind")
@@ -54,7 +53,6 @@ def read_settings(shared_state):
         "movies_kind": section.get("movies_kind") or "",
         "shows_kind": section.get("shows_kind") or "",
         "downloads_enabled": section.get("downloads_enabled") is True,
-        "authorized_pages": sorted(th_download.authorized_pages(shared_state)),
         "skip_login": bool(
             shared_state.values["database"]("skip_login").retrieve("th")
         ),
@@ -93,21 +91,6 @@ def save_settings(shared_state, data):
         if not isinstance(data["downloads_enabled"], bool):
             return "downloads_enabled must be true or false."
         updates[("TH", "downloads_enabled")] = str(data["downloads_enabled"])
-    if "authorized_pages" in data:
-        raw = data["authorized_pages"]
-        entries = raw if isinstance(raw, list) else str(raw or "").split()
-        host = updates.get(("Hostnames", "th"), Config("Hostnames").get("th") or "")
-        pages = []
-        for entry in entries:
-            page = authorized_page(entry, host)
-            if not page:
-                return (
-                    "Authorized pages are TH content pages: a path such as "
-                    "/catalogo/123 or the page's address on the TH hostname."
-                )
-            if page not in pages:
-                pages.append(page)
-        updates[("TH", "authorized_pages")] = " ".join(pages)
 
     login_changed = any(
         key in (("Hostnames", "th"), ("TH", "user"), ("TH", "password"))
@@ -119,32 +102,6 @@ def save_settings(shared_state, data):
     if login_changed:
         # a session of the previous host or account must not be reused
         th_session.invalidate_session(shared_state)
-    return None
-
-
-def authorized_page(entry, host):
-    """The content path of an entry: a path, or a page address on the TH host."""
-    entry = str(entry or "").strip()
-    try:
-        parts = urlsplit(entry)
-    except ValueError:
-        return None
-    if parts.netloc:
-        if not host or th_session.canonical_host(parts.netloc) != host:
-            return None
-        entry = urlunsplit(("", "", parts.path, parts.query, parts.fragment))
-    return th_metadata.parse_media_path(entry)
-
-
-def set_page_authorized(shared_state, media_path, authorized):
-    """Add or remove one content page; returns the error message or None."""
-    page = th_metadata.parse_media_path(media_path)
-    if not page or not isinstance(authorized, bool):
-        return "A TH content path and authorized true or false are required."
-    pages = sorted(th_download.authorized_pages(shared_state) - {page})
-    if authorized:
-        pages.append(page)
-    Config("TH").save("authorized_pages", " ".join(pages))
     return None
 
 
@@ -176,17 +133,6 @@ def setup_th_routes(app, shared_state):
     @require_api_key
     def put_th_settings():
         error = save_settings(shared_state, request.json)
-        if error:
-            return _json(400, success=False, error=error)
-        return _json(success=True, settings=read_settings(shared_state))
-
-    @app.post("/api/th/authorized")
-    @require_api_key
-    def th_authorize_page():
-        data = request.json or {}
-        error = set_page_authorized(
-            shared_state, data.get("media_path"), data.get("authorized")
-        )
         if error:
             return _json(400, success=False, error=error)
         return _json(success=True, settings=read_settings(shared_state))
@@ -286,7 +232,7 @@ def th_page_html(shared_state):
 
 _PAGE_HTML = """
 <div class="th" id="th">
-  <p class="th-note">TH releases reach Radarr, Sonarr and the "Send" button only for the authorized pages below, with downloads switched on. Use "Authorize" on a result for content you have the right to download; it covers that content page. Quasarr hands over only the links TH already shows your account; otherwise the release waits in the CAPTCHA queue until you have thanked it on TH yourself.</p>
+  <p class="th-note">With downloads switched on, TH releases reach Radarr, Sonarr and the "Send" button; switch them on only if you have the right to download what you grab. Quasarr hands over only the links TH already shows your account. Otherwise the release waits and your notification links its TH page: thank it there yourself, and Quasarr checks the page again on its own, with growing pauses, and sends the links to JDownloader.</p>
 
   <details class="th-box" id="th-settings-box">
     <summary>Settings</summary>
@@ -304,9 +250,7 @@ _PAGE_HTML = """
       <label for="th-shows-kind">Shows kind</label>
       <input id="th-shows-kind" type="text" autocomplete="off" placeholder="value of kind= in TH's show list address">
       <label for="th-downloads-enabled">Downloads</label>
-      <label class="th-check"><input id="th-downloads-enabled" type="checkbox"> only for the authorized pages below</label>
-      <label for="th-authorized">Authorized pages</label>
-      <textarea id="th-authorized" rows="2" placeholder="filled by the Authorize buttons; a TH page address or /catalogo/123 per line also works"></textarea>
+      <label class="th-check"><input id="th-downloads-enabled" type="checkbox"> for content you have the right to download</label>
     </div>
     <p class="th-actions">
       <button type="button" class="btn-primary" id="th-save">Save</button>
@@ -375,7 +319,6 @@ _PAGE_SCRIPT = r"""
   var $ = function(id) { return document.getElementById(id); };
   var last = null;
   var downloadsEnabled = false;
-  var authorizedPages = [];
   var STATUS_TEXT = {
     ok: 'Results', no_results: 'TH found nothing.',
     no_list: 'TH answered without a result list or a no-results notice: its layout may have changed.',
@@ -426,14 +369,12 @@ _PAGE_SCRIPT = r"""
       if (!data.success) { say('th-settings-status', data.error, true); return; }
       var s = data.settings;
       downloadsEnabled = !!s.downloads_enabled;
-      authorizedPages = s.authorized_pages || [];
       $('th-downloads').textContent = downloadsEnabled ? '' : 'TH downloads are disabled: results are metadata only.';
       $('th-hostname').value = s.hostname;
       $('th-path').value = s.releases_path;
       $('th-movies-kind').value = s.movies_kind;
       $('th-shows-kind').value = s.shows_kind;
       $('th-downloads-enabled').checked = !!s.downloads_enabled;
-      $('th-authorized').value = (s.authorized_pages || []).join('\n');
       $('th-user').placeholder = s.user_set ? 'unchanged' : 'not set';
       $('th-password').placeholder = s.password_set ? 'unchanged' : 'not set';
       if (!s.hostname || !s.user_set || !s.password_set || (!s.movies_kind && !s.shows_kind)) {
@@ -448,8 +389,7 @@ _PAGE_SCRIPT = r"""
       hostname: $('th-hostname').value, releases_path: $('th-path').value,
       movies_kind: $('th-movies-kind').value, shows_kind: $('th-shows-kind').value,
       user: $('th-user').value, password: $('th-password').value,
-      downloads_enabled: $('th-downloads-enabled').checked,
-      authorized_pages: $('th-authorized').value.split(/[\s,]+/).filter(Boolean)
+      downloads_enabled: $('th-downloads-enabled').checked
     };
     api('/api/th/settings', body, 'PUT').then(function(data) {
       $('th-password').value = '';
@@ -465,18 +405,7 @@ _PAGE_SCRIPT = r"""
     });
   });
 
-  var lastResult = null;
-  function setAuthorized(mediaPath, authorized) {
-    api('/api/th/authorized', {media_path: mediaPath, authorized: authorized}).then(function(data) {
-      if (!data.success) { say('th-status', data.error || 'error', true); return; }
-      authorizedPages = data.settings.authorized_pages || [];
-      $('th-authorized').value = authorizedPages.join('\n');
-      if (lastResult) render(lastResult);
-    });
-  }
-
   function render(result) {
-    lastResult = result;
     var table = $('th-results'), body = table.querySelector('tbody');
     var aggTable = $('th-aggregates'), aggBody = aggTable.querySelector('tbody');
     var aggregates = result.aggregates || [];
@@ -538,17 +467,7 @@ _PAGE_SCRIPT = r"""
       }
       cell(row, r.match === true ? 'accepted' : r.match === false ? 'rejected' : '');
       var jd = cell(row, '');
-      if (th.media_path) {
-        var allowed = authorizedPages.indexOf(th.media_path) >= 0;
-        var toggle = document.createElement('button');
-        toggle.type = 'button'; toggle.className = 'btn-secondary th-small';
-        toggle.textContent = allowed ? 'Revoke' : 'Authorize';
-        toggle.title = allowed ? 'Remove this content page from the authorized pages'
-          : 'I have the right to download this content: authorize its TH page';
-        toggle.addEventListener('click', function() { toggle.disabled = true; setAuthorized(th.media_path, !allowed); });
-        jd.appendChild(toggle);
-      }
-      if (downloadsEnabled && th.media_path && authorizedPages.indexOf(th.media_path) >= 0 && r.category && r.relevance !== 'possible') {
+      if (downloadsEnabled && th.media_path && r.category && r.relevance !== 'possible') {
         var send = document.createElement('button');
         send.type = 'button'; send.className = 'btn-secondary th-small'; send.textContent = 'Send';
         send.addEventListener('click', function() {

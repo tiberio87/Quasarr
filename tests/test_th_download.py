@@ -248,44 +248,14 @@ class EvidenceShapeTests(unittest.TestCase):
         self.assertTrue(th_download.extract_links(files, name_of("r1"), HOST).mismatch)
 
 
-class AuthorizationTests(unittest.TestCase):
-    def state(self, enabled, pages):
-        sections = {
-            "Hostnames": {"th": HOST},
-            "TH": {"downloads_enabled": enabled, "authorized_pages": pages},
-        }
+class SearchTests(unittest.TestCase):
+    def state(self, enabled):
+        sections = {"Hostnames": {"th": HOST}, "TH": {"downloads_enabled": enabled}}
         return SimpleNamespace(
             values={"config": lambda n: SimpleNamespace(get=sections[n].get)}
         )
 
-    def test_only_listed_pages_with_downloads_on(self):
-        on = self.state(True, "/catalogo/7, /catalogo/9\n bad /download/3")
-        self.assertEqual(
-            {"/catalogo/7", "/catalogo/9"}, th_download.authorized_pages(on)
-        )
-        self.assertTrue(th_download.download_allowed(on, "/catalogo/7"))
-        self.assertFalse(th_download.download_allowed(on, "/catalogo/8"))
-        self.assertFalse(
-            th_download.download_allowed(
-                self.state(False, "/catalogo/7"), "/catalogo/7"
-            )
-        )
-        self.assertFalse(
-            th_download.download_allowed(self.state(True, ""), "/catalogo/7")
-        )
-
-    def test_unauthorized_page_is_refused_before_any_request(self):
-        calls = []
-        with patch.object(
-            th_session, "fetch_via_requests_session", lambda *a, **k: calls.append(a)
-        ):
-            result = th_download.Source().get_download_links(
-                self.state(True, "/catalogo/9"), URL, [], "Movie.1080p", ""
-            )
-        self.assertTrue(result["terminal"])
-        self.assertEqual([], calls)
-
-    def test_newznab_offers_authorized_confirmed_matches_only(self):
+    def test_newznab_offers_confirmed_matches_only(self):
         from quasarr.search.sources import th_catalog, th_newznab
 
         def record(path, rid, imdb="tt0000001", match=True):
@@ -304,7 +274,7 @@ class AuthorizationTests(unittest.TestCase):
             record("/catalogo/7", "r3", imdb="tt0000009"),
             record("/catalogo/7", "r4", match=False),
         ]
-        state = self.state(True, "/catalogo/7")
+        state = self.state(True)
         state.values.update(internal_address="http://quasarr.invalid")
         with (
             patch.object(
@@ -322,7 +292,8 @@ class AuthorizationTests(unittest.TestCase):
                 state, __import__("time").time(), 2000, "Synthetic"
             )
         self.assertEqual(
-            ["Synthetic.Movie.2024.1080p.r1"], [r["details"]["title"] for r in found]
+            ["Synthetic.Movie.2024.1080p.r1", "Synthetic.Movie.2024.1080p.r2"],
+            [r["details"]["title"] for r in found],
         )
         self.assertEqual([], phrase)
         self.assertIn("/download/?payload=", found[0]["details"]["link"])
@@ -330,10 +301,14 @@ class AuthorizationTests(unittest.TestCase):
             {"th": th_newznab.Source},
             {k: type(v) for k, v in th_newznab.authorized_sources(state).items()},
         )
-        self.assertEqual(
-            {}, th_newznab.authorized_sources(self.state(False, "/catalogo/7"))
-        )
-        self.assertEqual({}, th_newznab.authorized_sources(self.state(True, "")))
+        self.assertEqual({}, th_newznab.authorized_sources(self.state(False)))
+
+
+WAITING = {
+    "links": [[URL, "th"]],
+    "protected": True,
+    "notification_details": {"reason": th_download.THANKS_NOTICE},
+}
 
 
 class SourceTests(unittest.TestCase):
@@ -353,7 +328,7 @@ class SourceTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.config = config = {
             "Hostnames": {"th": HOST},
-            "TH": {"downloads_enabled": True, "authorized_pages": "/catalogo/7"},
+            "TH": {"downloads_enabled": True},
         }
         self.state = SimpleNamespace(
             values={"config": lambda name: SimpleNamespace(get=config[name].get)}
@@ -375,9 +350,9 @@ class SourceTests(unittest.TestCase):
             self.links(),
         )
         self.pages[page] = (200, content(section("r1")))
-        self.assertEqual({"links": [[URL, "th"]], "protected": True}, self.links())
+        self.assertEqual(WAITING, self.links())
         self.pages[page] = (200, "<main></main>")
-        self.assertEqual({"links": [[URL, "th"]], "protected": True}, self.links())
+        self.assertEqual(WAITING, self.links())
         self.pages[page] = (404, "")
         result = self.links()
         self.assertTrue(result["terminal"])
@@ -453,11 +428,11 @@ class EndToEndTests(unittest.TestCase):
         Config("TH").save("user", mock.USER)
         Config("TH").save("password", mock.PASSWORD)
         Config("TH").save("downloads_enabled", "True")
-        Config("TH").save("authorized_pages", "/catalogo/7")
         init_default_download_categories()
 
         self.site = mock.Site()
         self.thanked = False
+        self.page_status = 200
         server = ThreadingHTTPServer(("127.0.0.1", 0), mock.Handler)
         server.daemon_threads = True
         server.site = self.site
@@ -469,6 +444,8 @@ class EndToEndTests(unittest.TestCase):
         def content_page(handler, logged_in):
             if not logged_in:
                 return handler._send(302, headers=[("Location", "/accedi")])
+            if self.page_status != 200:
+                return handler._send(self.page_status, "<html></html>")
             # the names these tests grab, as TH's version key carries them
             names = ["Synthetic.Movie.2024.1080p.WEB", "Synthetic.Show.S01E02.1080p"]
             mine = (
@@ -490,6 +467,7 @@ class EndToEndTests(unittest.TestCase):
         self.jd = []
         self.jd_params = []
         self.notes = []
+        self.details = []
         test = self
 
         class Linkgrabber:
@@ -516,10 +494,20 @@ class EndToEndTests(unittest.TestCase):
             patch.object(shared_state, "run_device_request", run_device_request),
             patch(
                 "quasarr.downloads.send_tracked_notification",
-                side_effect=lambda *a, **k: self.notes.append(k["case"]) or {"n": 1},
+                side_effect=lambda *a, **k: (
+                    (
+                        self.notes.append(k["case"])
+                        or self.details.append(k.get("details"))
+                    )
+                    or {"n": 1}
+                ),
             ),
             patch(
                 "quasarr.downloads.update_release_notification",
+                side_effect=lambda s, release, case, **k: self.notes.append(case),
+            ),
+            patch(
+                "quasarr.api.th.downloads.update_release_notification",
                 side_effect=lambda s, release, case, **k: self.notes.append(case),
             ),
         ]
@@ -662,6 +650,115 @@ class EndToEndTests(unittest.TestCase):
         paths = {urlsplit(p).path for m, p in self.site.requests if m == "GET"}
         self.assertEqual({"/", "/catalogo/7"}, paths)
         self.assertNotIn("/go/1", {s[3] for s in mock.ROUTE["seen"]})
+
+    def grab_waiting(self):
+        code, _, body = self.call(
+            "POST",
+            "/api/th/grab",
+            {
+                "release_id": "r1",
+                "media_path": "/catalogo/7",
+                "title": "Synthetic.Movie.2024.1080p.WEB",
+                "category": "movies",
+            },
+        )
+        self.assertEqual(200, code, body)
+        grabbed = json.loads(body)
+        self.assertEqual("waiting", grabbed["state"])
+        return grabbed["package_id"]
+
+    def page_reads(self):
+        return sum(1 for m, p in self.site.requests if m == "GET" and "/catalogo/" in p)
+
+    def test_watcher_sends_the_links_once_the_user_thanked(self):
+        from quasarr.api.th.downloads import WATCH_DELAYS, Watcher
+
+        package_id = self.grab_waiting()
+        # the waiting notification explains the manual thanks
+        self.assertEqual([{"reason": th_download.THANKS_NOTICE}], self.details)
+        watcher, reads = Watcher(self.shared_state), self.page_reads()
+
+        self.assertIsNone(watcher.tick(now=0))  # first read only after a pause
+        self.assertIsNone(watcher.tick(now=WATCH_DELAYS[0] - 1))
+        self.assertEqual(reads, self.page_reads())
+        self.assertEqual((package_id, "waiting"), watcher.tick(now=WATCH_DELAYS[0]))
+        self.assertEqual(reads + 1, self.page_reads())
+        # the pause grows while nobody thanked
+        next_read = WATCH_DELAYS[0] + WATCH_DELAYS[1]
+        self.assertIsNone(watcher.tick(now=next_read - 1))
+
+        # a duplicate grab (Radarr again) neither sends nor queues anything new
+        self.thanked = True
+        self.assertEqual(package_id, self.grab_waiting_or_existing())
+        self.assertEqual([], self.jd)
+
+        self.assertEqual((package_id, "sent"), watcher.tick(now=next_read))
+        self.assertEqual(1, len(self.jd))
+        self.assertIsNone(self.protected(package_id))
+        self.assertEqual(["captcha", "solved"], [str(n.value) for n in self.notes])
+        # nothing left to read, and no POST besides the login
+        reads = self.page_reads()
+        self.assertIsNone(watcher.tick(now=next_read + 10**6))
+        self.assertEqual(reads, self.page_reads())
+        posts = [p for m, p in self.site.requests if m == "POST"]
+        self.assertEqual(["/accedi"], [urlsplit(p).path for p in posts])
+
+    def grab_waiting_or_existing(self):
+        code, _, body = self.call(
+            "POST",
+            "/api/th/grab",
+            {
+                "release_id": "r1",
+                "media_path": "/catalogo/7",
+                "title": "Synthetic.Movie.2024.1080p.WEB",
+                "category": "movies",
+            },
+        )
+        self.assertEqual(200, code, body)
+        return json.loads(body)["package_id"]
+
+    def test_watcher_backs_off_after_errors_and_stops_on_gone_pages(self):
+        from quasarr.api.th.downloads import (
+            WATCH_DELAYS,
+            WATCH_ERROR_PAUSE_SECONDS,
+            Watcher,
+        )
+
+        package_id = self.grab_waiting()
+        watcher = Watcher(self.shared_state)
+        watcher.tick(now=0)
+        mock.ROUTE["fail"] = True
+        self.assertEqual((package_id, "error"), watcher.tick(now=WATCH_DELAYS[0]))
+        mock.ROUTE["fail"] = False
+        reads = self.page_reads()
+        # TH is left alone during the pause, then read again
+        later = WATCH_DELAYS[0] + WATCH_ERROR_PAUSE_SECONDS
+        self.assertIsNone(watcher.tick(now=later - 1))
+        self.assertEqual(reads, self.page_reads())
+        self.assertIsNotNone(self.protected(package_id))
+
+        # the page is gone: the package fails, nothing is sent or read again
+        self.page_status = 404
+        self.assertEqual((package_id, "gone"), watcher.tick(now=later))
+        self.assertIsNone(self.protected(package_id))
+        self.assertIsNotNone(self.shared_state.get_db("failed").retrieve(package_id))
+        self.assertEqual(["captcha", "failed"], [str(n.value) for n in self.notes])
+        reads = self.page_reads()
+        self.assertIsNone(watcher.tick(now=later + 10**6))
+        self.assertEqual(reads, self.page_reads())
+        self.assertEqual([], self.jd)
+
+    def test_watcher_reads_nothing_while_downloads_are_off(self):
+        from quasarr.api.th.downloads import Watcher
+        from quasarr.storage.config import Config
+
+        self.grab_waiting()
+        Config("TH").save("downloads_enabled", "False")
+        reads = self.page_reads()
+        watcher = Watcher(self.shared_state)
+        self.assertIsNone(watcher.tick(now=0))
+        self.assertIsNone(watcher.tick(now=10**6))
+        self.assertEqual(reads, self.page_reads())
 
     def test_grab_with_visible_links_goes_straight_to_jdownloader(self):
         self.thanked = True
